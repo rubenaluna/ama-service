@@ -16,7 +16,7 @@ AMA (Ask Me Anything) Service is a lightweight GraphQL application that streams 
 - `src/api/api.py` – GraphQL subscription implementation that streams model output.
 - `src/inference/inference.py` – Embedding, retrieval, and chat completion logic.
 - `src/scripts/context.py` – Local helper that ingests a plain-text file and stores embeddings in Chroma.
-- `chroma/` – On-disk vector store created by Chroma (generated after running the loader).
+- `chroma/` – On-disk vector store created by Chroma (generated after running the loader). It contains personal context and is git-ignored; never commit it.
 - `Dockerfile` – Container definition targeting Python 3.11 slim.
 
 ## Prerequisites
