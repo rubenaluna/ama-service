@@ -1,118 +1,74 @@
-# AMA Service
+# AMA service
 
-AMA (Ask Me Anything) Service is a lightweight GraphQL application that streams answers to questions about you. It combines OpenAI-powered generation with a Chroma vector store so responses can be grounded in a curated knowledge base.
+A small retrieval-augmented "Ask Me Anything" API for my personal site. Visitors ask a question; the service retrieves the most relevant passages from a private context file and has Claude answer in the first person, streamed back as server-sent events.
 
-## Project Highlights
+```
+question ─▶ Chroma (local embeddings) ─▶ top-k passages ─▶ Claude (Haiku 5.5) ─▶ SSE tokens
+                 ▲
+     private S3 object, indexed in memory at startup (never committed)
+```
 
-- Real-time GraphQL subscription API built with Ariadne and Starlette.
-- Retrieval-Augmented Generation (RAG) using a persistent Chroma database.
-- OpenAI `gpt-4o-mini` for streaming chat completions and `text-embedding-3-small` for embeddings.
-- Optional loader utility that ingests context from a local file and persists embeddings for inference.
-- Simple Docker image and Uvicorn entrypoint for local or containerized deployments.
+## How it works
 
-## Repository Layout
+- **Private context.** The knowledge base is one Markdown file in S3 (`CONTEXT_S3_URI`), or a local file (`CONTEXT_FILE_PATH`) in development. It is never stored in this repo.
+- **Structure-aware chunking.** `src/scripts/context.py` splits on Markdown headings and packs whole bullets/paragraphs into chunks of at most 180 words. Each chunk is prefixed with its heading path (`Professional Experience > Worlds — UI Team Lead`) so it stands alone when retrieved.
+- **Retrieval.** Chroma's built-in local embedding model (all-MiniLM-L6-v2 via ONNX) embeds chunks and questions. No embedding API or key is involved, and the model is baked into the image. The index is rebuilt in memory on every cold start, so updating the S3 file and restarting is the whole "reindex" story.
+- **Generation.** `src/inference/inference.py` sends the retrieved passages plus the question to Claude (`claude-haiku-5-5` by default, override with `ANTHROPIC_MODEL`) and streams the reply. The system prompt grounds answers in the context, declines off-topic questions, and treats the context and question as data rather than instructions.
+- **Transport.** `POST /ask` with `{"question": "..."}` returns `text/event-stream` with `token`, `done` and `error` events. `GET /health` is the readiness check.
 
-- `src/main.py` – ASGI entrypoint that wires the GraphQL schema.
-- `src/api/api.py` – GraphQL subscription implementation that streams model output.
-- `src/inference/inference.py` – Embedding, retrieval, and chat completion logic.
-- `src/scripts/context.py` – Local helper that ingests a plain-text file and stores embeddings in Chroma.
-- `chroma/` – On-disk vector store created by Chroma (generated after running the loader). It contains personal context and is git-ignored; never commit it.
-- `Dockerfile` – Container definition targeting Python 3.11 slim.
+## Safeguards (the endpoint is public)
 
-## Prerequisites
+- CORS only for `ALLOWED_ORIGINS` (default `https://rubenluna.com,https://www.rubenluna.com`).
+- Questions capped at `MAX_QUESTION_CHARS` (500); answers capped at `MAX_TOKENS` (500).
+- Per-client and global rate limits (`RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_PER_DAY`, `GLOBAL_LIMIT_PER_DAY`). These are in-memory and per container, so treat them as a best-effort brake. The hard caps are the Lambda's reserved concurrency and a spend limit on the Anthropic workspace.
+- Errors are logged server-side; clients only see a generic message.
 
-- Python 3.11+
-- `pip` (or `uv`, `pipx`, etc.)
-- OpenAI API access with billing enabled
+## Configuration
 
-## Environment Variables
+| Variable | Purpose |
+| --- | --- |
+| `ANTHROPIC_API_KEY` | Claude API key (a Lambda secret/env var, never committed) |
+| `CONTEXT_S3_URI` | `s3://bucket/key` of the private context file |
+| `CONTEXT_FILE_PATH` | Local context file for development (used if no S3 URI) |
+| `ANTHROPIC_MODEL`, `MAX_TOKENS`, `TOP_K` | Model, answer length and number of retrieved chunks (default 6) |
+| `ALLOWED_ORIGINS`, `MAX_QUESTION_CHARS`, `RATE_LIMIT_*`, `GLOBAL_LIMIT_PER_DAY` | Safeguards above |
 
-| Variable            | Required | Description                                                            |
-| ------------------- | -------- | ---------------------------------------------------------------------- |
-| `OPENAI_API_KEY`    | Yes      | API key used for both embedding and chat completion requests.          |
-| `CONTEXT_S3_URI`    | Loader   | `s3://bucket/key` of the private context file (used in deployment).    |
-| `CONTEXT_FILE_PATH` | Loader   | Local file to use instead of S3 (local development).                   |
-| `PORT`              | Optional | Port exposed by the ASGI app (defaults to `8000`).                     |
-
-When `CONTEXT_S3_URI` is used, AWS credentials come from the standard sources (environment variables, config files, or the ECS task role). The role needs `s3:GetObject` on that object. If both `CONTEXT_S3_URI` and `CONTEXT_FILE_PATH` are set, S3 wins.
-
-## Local Setup
+## Run locally
 
 ```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
+export ANTHROPIC_API_KEY=...            # or put it in .env
+export CONTEXT_FILE_PATH=./context.md   # keep this file out of git
+ALLOWED_ORIGINS=http://localhost:5173 uvicorn src.main:app --port 8080
+
+curl -N -X POST localhost:8080/ask -H 'content-type: application/json' \
+  -d '{"question":"What do you do at Pienso?"}'
 ```
 
-Populate a `.env` file (or export variables) with the values in the table above.
-
-## Building the Knowledge Base
-
-The knowledge base is a Chroma collection named `context`, built from a plain-text or Markdown file about you. **That file is personal data and is never committed to this repo** (`chroma/` is git-ignored and excluded from the Docker image).
+## Tests
 
 ```bash
-source .venv/bin/activate
-# local development: point at a file on your machine
-CONTEXT_FILE_PATH=/path/to/context.md python -m src.scripts.context
-# or read it from a private S3 object
-CONTEXT_S3_URI=s3://my-private-bucket/context.md python -m src.scripts.context
+python -m pytest
 ```
 
-The loader splits the text into overlapping 500-word chunks, embeds them with OpenAI, and **replaces** the collection, so it is safe to re-run whenever the source changes.
+Tests use a fake embedder and a fake Claude stream, so they need no network, keys or model download.
 
-In deployment this happens automatically: the container's entrypoint (`start.sh`) runs the loader against `CONTEXT_S3_URI` and then starts the API. If the load fails (missing object, no permission, empty file) the container exits instead of serving an empty knowledge base. To update your answers, edit the file in S3 and redeploy (or restart the service).
+## Deploy
 
-## Running the API (Local)
+The image (`Dockerfile`) runs on AWS Lambda behind a Function URL with response streaming, using the [Lambda Web Adapter](https://github.com/awslabs/aws-lambda-web-adapter) so the same ASGI app runs locally and on Lambda. `.github/workflows/deploy.yaml` runs the tests, pushes the image to ECR and updates the function on every push to `main`.
 
-```bash
-source .venv/bin/activate
-uvicorn src.main:app --host 0.0.0.0 --port ${PORT:-8000}
+The workflow needs these to exist first, or the deploy step fails:
+
+- a Lambda function `ama-service` (container image, 1024 MB, Function URL with `RESPONSE_STREAM`, reserved concurrency set low)
+- function env vars `CONTEXT_S3_URI`, `ANTHROPIC_API_KEY` (or a secret reference), `ALLOWED_ORIGINS`; the execution role needs `s3:GetObject` on the context object
+- the GitHub repository secret `AWS_ROLE_TO_ASSUME` (an OIDC role allowed to push to ECR and call `lambda:UpdateFunctionCode`)
+
+## Layout
+
 ```
-
-By default the service enables debug logging and loads environment variables via `python-dotenv` (`.env` in the project root).
-
-## GraphQL Usage
-
-The service exposes a single subscription `ask(question: String!): String!`. You can connect with a GraphQL IDE that supports subscriptions (e.g., Altair, GraphiQL with websockets, or Apollo Sandbox).
-
-Example operation:
-
-```graphql
-subscription AskMe {
-  ask(question: "What projects have you been working on lately?")
-}
+src/main.py                 Starlette app: /ask (SSE), /health, CORS, rate limiting
+src/inference/inference.py  retrieve + stream answer from Claude
+src/scripts/context.py      read source (S3/file), chunk Markdown, build Chroma collection
+tests/                      chunking, retrieval, API behaviour, safeguards
 ```
-
-Each chunk streamed by the OpenAI API is forwarded to the client; the final empty string completes the subscription.
-
-## Docker
-
-Build and run the container, pointing it at a local context file:
-
-```bash
-docker build -t ama-service .
-docker run --rm -p 8000:8000 \
-  -e OPENAI_API_KEY=$OPENAI_API_KEY \
-  -e CONTEXT_FILE_PATH=/data/context.md \
-  -v "/path/to/context.md:/data/context.md:ro" \
-  ama-service
-```
-
-On startup the container builds the knowledge base (see above) and then serves the API. The vector store lives inside the container and is rebuilt on every start. To use S3 instead, set `CONTEXT_S3_URI` and provide AWS credentials.
-
-## Deployment (AWS ECS)
-
-`.github/workflows/deploy.yaml` builds the image, pushes it to ECR and updates the ECS service on every push to `main`. Before the first deploy:
-
-- Upload your context file to a **private** S3 bucket and set `CONTEXT_S3_URI` in `ecs-task-def.json` (it ships with a placeholder).
-- Grant the task role `s3:GetObject` on that object.
-
-## Troubleshooting
-
-- **Missing context**: Run `python -m src.scripts.context` (locally) or check the container logs (deployed); the container exits at startup if the loader fails.
-- **OpenAI errors**: Verify billing status and model availability; throttling or permission issues surface in the logs.
-
-## Contributing
-
-Issues and pull requests are welcome. When proposing changes, include steps to reproduce, updated documentation if needed, and note any additional environment requirements.

@@ -1,4 +1,4 @@
-name: CI/CD Deploy to AWS ECS
+name: Deploy to AWS Lambda
 
 on:
   push:
@@ -7,11 +7,21 @@ on:
 env:
   AWS_REGION: us-east-2
   ECR_REPO: rubenluna/ama-service-repository
-  ECS_CLUSTER: rubenluna-cluster
-  ECS_SERVICE: ama-service
+  LAMBDA_FUNCTION: ama-service
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m pytest -q
+
   deploy:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -25,23 +35,21 @@ jobs:
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
-          aws-region: ${{ secrets.AWS_REGION }}
+          aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to Amazon ECR
         id: ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build, tag, and push image
+      - name: Build and push image
         run: |
-          IMAGE_URI=${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPO }}:latest
-          docker build -t $IMAGE_URI .
-          docker push $IMAGE_URI
-          echo "IMAGE_URI=$IMAGE_URI" >> $GITHUB_ENV
+          IMAGE_URI=${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPO }}:${{ github.sha }}
+          # Lambda rejects the multi-platform manifests that BuildKit attestations create.
+          docker build --provenance=false --platform linux/amd64 -t "$IMAGE_URI" .
+          docker push "$IMAGE_URI"
+          echo "IMAGE_URI=$IMAGE_URI" >> "$GITHUB_ENV"
 
-      - name: Update ECS service
-        uses: aws-actions/amazon-ecs-deploy-task-definition@v1
-        with:
-          task-definition: ecs-task-def.json
-          service: ${{ env.ECS_SERVICE }}
-          cluster: ${{ env.ECS_CLUSTER }}
-          image: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPO }}:latest
+      - name: Update Lambda function
+        run: |
+          aws lambda update-function-code --function-name "$LAMBDA_FUNCTION" --image-uri "$IMAGE_URI"
+          aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION"
