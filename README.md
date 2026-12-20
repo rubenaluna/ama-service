@@ -30,10 +30,11 @@ AMA (Ask Me Anything) Service is a lightweight GraphQL application that streams 
 | Variable            | Required | Description                                                            |
 | ------------------- | -------- | ---------------------------------------------------------------------- |
 | `OPENAI_API_KEY`    | Yes      | API key used for both embedding and chat completion requests.          |
-| `CONTEXT_FILE_PATH` | Loader   | Absolute path to a local plain-text file for seeding the vector store. |
+| `CONTEXT_S3_URI`    | Loader   | `s3://bucket/key` of the private context file (used in deployment).    |
+| `CONTEXT_FILE_PATH` | Loader   | Local file to use instead of S3 (local development).                   |
 | `PORT`              | Optional | Port exposed by the ASGI app (defaults to `8000`).                     |
 
-If you are supplying custom AWS credentials for the loader, rely on the standard AWS environment variables or configuration files (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, etc.).
+When `CONTEXT_S3_URI` is used, AWS credentials come from the standard sources (environment variables, config files, or the ECS task role). The role needs `s3:GetObject` on that object. If both `CONTEXT_S3_URI` and `CONTEXT_FILE_PATH` are set, S3 wins.
 
 ## Local Setup
 
@@ -48,27 +49,19 @@ Populate a `.env` file (or export variables) with the values in the table above.
 
 ## Building the Knowledge Base
 
-Before you run the API, create or refresh the Chroma collection. Choose the option that matches your data source.
-
-**Local file source (`src/scripts/context.py`):**
+The knowledge base is a Chroma collection named `context`, built from a plain-text or Markdown file about you. **That file is personal data and is never committed to this repo** (`chroma/` is git-ignored and excluded from the Docker image).
 
 ```bash
 source .venv/bin/activate
-python -m src.scripts.context
+# local development: point at a file on your machine
+CONTEXT_FILE_PATH=/path/to/context.md python -m src.scripts.context
+# or read it from a private S3 object
+CONTEXT_S3_URI=s3://my-private-bucket/context.md python -m src.scripts.context
 ```
 
-Set `CONTEXT_FILE_PATH` to the location of the file that should be embedded.
+The loader splits the text into overlapping 500-word chunks, embeds them with OpenAI, and **replaces** the collection, so it is safe to re-run whenever the source changes.
 
-**Remote S3 source (`src/scripts/loader.py`):**
-
-```bash
-source .venv/bin/activate
-python -m src.scripts.loader
-```
-
-Set `CONTEXT_FILE_PATH` to the local object path. This loader downloads file, chunks it, generates embeddings via OpenAI, and persists the collection to the `chroma/` directory.
-
-Re-run either loader whenever the source content changes.
+In deployment this happens automatically: the container's entrypoint (`start.sh`) runs the loader against `CONTEXT_S3_URI` and then starts the API. If the load fails (missing object, no permission, empty file) the container exits instead of serving an empty knowledge base. To update your answers, edit the file in S3 and redeploy (or restart the service).
 
 ## Running the API (Local)
 
@@ -95,23 +88,29 @@ Each chunk streamed by the OpenAI API is forwarded to the client; the final empt
 
 ## Docker
 
-Build and run the container:
+Build and run the container, pointing it at a local context file:
 
 ```bash
 docker build -t ama-service .
 docker run --rm -p 8000:8000 \
   -e OPENAI_API_KEY=$OPENAI_API_KEY \
-  -e CONTEXT_FILE_PATH=$CONTEXT_FILE_PATH \
-  -e CONTEXT_FILE_URL=$CONTEXT_FILE_URL \
-  -v "$(pwd)/chroma:/app/chroma" \
+  -e CONTEXT_FILE_PATH=/data/context.md \
+  -v "/path/to/context.md:/data/context.md:ro" \
   ama-service
 ```
 
-Mount the `chroma/` directory so embeddings persist across container runs. Populate the collection on the host (recommended) or within the container by invoking the appropriate loader.
+On startup the container builds the knowledge base (see above) and then serves the API. The vector store lives inside the container and is rebuilt on every start. To use S3 instead, set `CONTEXT_S3_URI` and provide AWS credentials.
+
+## Deployment (AWS ECS)
+
+`.github/workflows/deploy.yaml` builds the image, pushes it to ECR and updates the ECS service on every push to `main`. Before the first deploy:
+
+- Upload your context file to a **private** S3 bucket and set `CONTEXT_S3_URI` in `ecs-task-def.json` (it ships with a placeholder).
+- Grant the task role `s3:GetObject` on that object.
 
 ## Troubleshooting
 
-- **Missing context**: Ensure the relevant loader (`src/scripts/context.py` or `src/scripts/loader.py`) has been run and the `chroma/` folder contains a `context` collection.
+- **Missing context**: Run `python -m src.scripts.context` (locally) or check the container logs (deployed); the container exits at startup if the loader fails.
 - **OpenAI errors**: Verify billing status and model availability; throttling or permission issues surface in the logs.
 
 ## Contributing

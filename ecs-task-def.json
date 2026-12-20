@@ -21,6 +21,10 @@
         {
           "name": "PORT",
           "value": "8000"
+        },
+        {
+          "name": "CONTEXT_S3_URI",
+          "value": "s3://YOUR-BUCKET/context.md"
         }
       ],
       "secrets": [
