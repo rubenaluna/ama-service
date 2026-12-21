@@ -3,9 +3,9 @@
 A small retrieval-augmented "Ask Me Anything" GraphQL API for my personal site. A visitor asks a question; the service retrieves the most relevant passages from a private context file and has Claude answer in the first person, streaming the reply token by token.
 
 ```
-question ─▶ Chroma (local embeddings) ─▶ top-k passages ─▶ Claude (Haiku 5.5) ─▶ streamed tokens
-                 ▲
-     private S3 object, indexed in memory at startup (never committed)
+question ─▶ thinking (follow-ups only) ─▶ Chroma (local embeddings) ─▶ top-k passages ─▶ prompt | Claude (Haiku 5.5) ─▶ streamed tokens
+                                                ▲
+                    private S3 object, indexed in memory at startup (never committed)
 ```
 
 ## How it works
@@ -13,7 +13,8 @@ question ─▶ Chroma (local embeddings) ─▶ top-k passages ─▶ Claude (H
 - **Private context.** The knowledge base is one Markdown file in S3 (`CONTEXT_S3_URI`), or a local file (`CONTEXT_FILE_PATH`) in development. It is never stored in this repo.
 - **Structure-aware chunking.** `src/scripts/context.py` splits on Markdown headings and packs whole bullets/paragraphs into chunks of at most 180 words. Each chunk is prefixed with its heading path (`Professional Experience > Worlds — UI Team Lead`) so it stands alone when retrieved.
 - **Retrieval.** Chroma's built-in local embedding model (all-MiniLM-L6-v2 via ONNX) embeds chunks and questions. No embedding API or key is involved, and the model is baked into the image. The index is rebuilt in memory on every start, so updating the S3 file and restarting is the whole "reindex" story.
-- **Follow-ups (thinking).** `src/thinking/thinking.py` handles multi-turn chat. The website sends the last few messages as `history`. For a follow-up ("tell me more about that"), a small Claude call rewrites the latest message into a standalone search query, or leaves it unchanged if it already makes sense. The first question in a chat skips this step. The rewrite is only used to search the index; the answer is still written from the visitor's own words, and if the rewrite fails or times out we fall back to the previous question plus the new one.
+- **Built on LangChain.** The model calls are `langchain-anthropic` `ChatAnthropic` instances composed with LCEL (`prompt | model | parser`), and retrieval is a LangChain `BaseRetriever` over the in-memory Chroma collection. The pipeline in `src/inference/inference.py` is what you read to see how a question becomes an answer. Only `langchain-core` and `langchain-anthropic` are used. LangSmith tracing ships with `langchain-core` but stays off unless `LANGSMITH_TRACING` is set.
+- **Follow-ups (thinking).** `src/thinking/thinking.py` handles multi-turn chat. The website sends the last few messages as `history`. For a follow-up ("tell me more about that"), a small Claude call (a LangChain chain with a built-in fallback) rewrites the latest message into a standalone search query, or leaves it unchanged if it already makes sense. The first question in a chat skips this step. The rewrite is only used to search the index; the answer is still written from the visitor's own words, and if the rewrite fails or times out we fall back to the previous question plus the new one.
 - **Generation.** `src/inference/inference.py` sends the retrieved passages plus the question to Claude (`claude-haiku-5-5` by default, override with `ANTHROPIC_MODEL`) and streams the reply. The system prompt grounds answers in the context, declines off-topic questions, and treats the context and question as data rather than instructions.
 - **API.** GraphQL at `/graphql`:
   - `subscription { ask(question: "...") }` streams the answer over a websocket (`graphql-transport-ws`).
@@ -59,7 +60,7 @@ curl -s localhost:8000/graphql -H 'content-type: application/json' \
 python -m pytest
 ```
 
-Tests use a fake embedder and a fake Claude stream, so they need no network, keys or model download. They cover chunking, retrieval, the GraphQL query and websocket subscription, follow-up rewriting, and the safeguards.
+Tests use a fake embedder and a fake LangChain chat model (`tests/fakes.py`), so they need no network, keys or model download. They cover chunking, retrieval, the GraphQL query and websocket subscription, follow-up rewriting, and the safeguards.
 
 ## Deploy
 
@@ -74,7 +75,7 @@ src/main.py                 ASGI app: /graphql (HTTP + websocket), /health, CORS
 src/api/api.py              GraphQL schema and resolvers
 src/safeguards.py           input validation, history limits, origin check, rate limiting
 src/thinking/thinking.py    turn follow-up messages into standalone search queries
-src/inference/inference.py  retrieve + stream answer from Claude
+src/inference/inference.py  LangChain pipeline: retriever + prompt | Claude, streamed
 src/scripts/context.py      read source (S3/file), chunk Markdown, build Chroma collection
 tests/                      chunking, retrieval, API behaviour, safeguards
 ```
