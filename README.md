@@ -21,7 +21,7 @@ question ─▶ Chroma (local embeddings) ─▶ top-k passages ─▶ Claude (H
 
 ## Safeguards (the endpoint is public)
 
-- Origin allow-list (`ALLOWED_ORIGINS`, default `https://rubenluna.com,https://www.rubenluna.com`) enforced for HTTP (CORS) and websocket connections.
+- Origin allow-list (`ALLOWED_ORIGINS`, default `https://rubenluna.com,https://www.rubenluna.com`) enforced for HTTP (CORS) and websocket connections. The deployed box also allows `http://localhost:5173` (the Vite dev server) so the website can be developed against the live service; remove it from `deploy/deploy.sh` to lock that down.
 - Questions capped at `MAX_QUESTION_CHARS` (500); answers capped at `MAX_TOKENS` (500). GraphQL debug mode is off.
 - Per-client and global rate limits (`RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_PER_DAY`, `GLOBAL_LIMIT_PER_DAY`). They are in memory and per process, so treat them as a best-effort brake; the hard cap is a spend limit on the Anthropic workspace.
 - Errors are logged server-side; clients only see a generic message.
