@@ -1,42 +1,56 @@
+"""GraphQL schema: ``Subscription.ask`` streams an answer, ``Query.ask`` returns it whole."""
+
 import logging
-from ariadne import gql, make_executable_schema, SubscriptionType
-from src.inference.inference import infer
+
+from ariadne import QueryType, SubscriptionType, gql, make_executable_schema
+from graphql import GraphQLError
+
+from src import safeguards
+from src.inference import inference
 
 logger = logging.getLogger(__name__)
 
+type_defs = gql(
+    """
+    type Query {
+      ask(question: String!): String!
+    }
+    type Subscription {
+      ask(question: String!): String!
+    }
+    """
+)
+
+query = QueryType()
 subscription = SubscriptionType()
+
+GENERIC_ERROR = "Something went wrong. Please try again."
+
+
+@query.field("ask")
+async def resolve_query_ask(_, info, question: str):
+    question = safeguards.check_request(info.context["request"], question)
+    try:
+        return "".join([chunk async for chunk in inference.infer(question)])
+    except Exception:
+        logger.exception("Inference failed")
+        raise GraphQLError(GENERIC_ERROR)
 
 
 @subscription.source("ask")
 async def ask_source(_, info, question: str):
-    response = await infer(question)
-
-    answer = ""
-    async for chunk in response:
-        delta = chunk.choices[0].delta.content or ""
-        if delta:
-            answer += delta
-            yield delta
-
-    logger.info(f"\n\tQuestion: {question} \n\tAnswer: {answer}")
-    yield ""
+    question = safeguards.check_request(info.context["request"], question)
+    try:
+        async for chunk in inference.infer(question):
+            yield chunk
+    except Exception:
+        logger.exception("Inference failed")
+        raise GraphQLError(GENERIC_ERROR)
 
 
 @subscription.field("ask")
-async def ask_field(event, info, question: str):
+def ask_field(event, info, question: str):
     return event
 
 
-schema = make_executable_schema(
-    gql(
-        """
-  type Query {
-    ask(question: String!): String!
-  }
-  type Subscription {
-    ask(question: String!): String!
-  }
-"""
-    ),
-    subscription,
-)
+schema = make_executable_schema(type_defs, query, subscription)

@@ -1,119 +1,73 @@
-# AMA Service
+# AMA service
 
-AMA (Ask Me Anything) Service is a lightweight GraphQL application that streams answers to questions about you. It combines OpenAI-powered generation with a Chroma vector store so responses can be grounded in a curated knowledge base.
+A small retrieval-augmented "Ask Me Anything" GraphQL API for my personal site. A visitor asks a question; the service retrieves the most relevant passages from a private context file and has Claude answer in the first person, streaming the reply token by token.
 
-## Project Highlights
+```
+question ─▶ Chroma (local embeddings) ─▶ top-k passages ─▶ Claude (Haiku 5.5) ─▶ streamed tokens
+                 ▲
+     private S3 object, indexed in memory at startup (never committed)
+```
 
-- Real-time GraphQL subscription API built with Ariadne and Starlette.
-- Retrieval-Augmented Generation (RAG) using a persistent Chroma database.
-- OpenAI `gpt-4o-mini` for streaming chat completions and `text-embedding-3-small` for embeddings.
-- Optional loader utility that ingests context from a local file and persists embeddings for inference.
-- Simple Docker image and Uvicorn entrypoint for local or containerized deployments.
+## How it works
 
-## Repository Layout
+- **Private context.** The knowledge base is one Markdown file in S3 (`CONTEXT_S3_URI`), or a local file (`CONTEXT_FILE_PATH`) in development. It is never stored in this repo.
+- **Structure-aware chunking.** `src/scripts/context.py` splits on Markdown headings and packs whole bullets/paragraphs into chunks of at most 180 words. Each chunk is prefixed with its heading path (`Professional Experience > Worlds — UI Team Lead`) so it stands alone when retrieved.
+- **Retrieval.** Chroma's built-in local embedding model (all-MiniLM-L6-v2 via ONNX) embeds chunks and questions. No embedding API or key is involved, and the model is baked into the image. The index is rebuilt in memory on every start, so updating the S3 file and restarting is the whole "reindex" story.
+- **Generation.** `src/inference/inference.py` sends the retrieved passages plus the question to Claude (`claude-haiku-5-5` by default, override with `ANTHROPIC_MODEL`) and streams the reply. The system prompt grounds answers in the context, declines off-topic questions, and treats the context and question as data rather than instructions.
+- **API.** GraphQL at `/graphql`:
+  - `subscription { ask(question: "...") }` streams the answer over a websocket (`graphql-transport-ws`).
+  - `query { ask(question: "...") }` returns the whole answer over HTTP.
+  - `GET /health` is the readiness check.
 
-- `src/main.py` – ASGI entrypoint that wires the GraphQL schema.
-- `src/api/api.py` – GraphQL subscription implementation that streams model output.
-- `src/inference/inference.py` – Embedding, retrieval, and chat completion logic.
-- `src/scripts/context.py` – Local helper that ingests a plain-text file and stores embeddings in Chroma.
-- `chroma/` – On-disk vector store created by Chroma (generated after running the loader). It contains personal context and is git-ignored; never commit it.
-- `Dockerfile` – Container definition targeting Python 3.11 slim.
+## Safeguards (the endpoint is public)
 
-## Prerequisites
+- Origin allow-list (`ALLOWED_ORIGINS`, default `https://rubenluna.com,https://www.rubenluna.com`) enforced for HTTP (CORS) and websocket connections.
+- Questions capped at `MAX_QUESTION_CHARS` (500); answers capped at `MAX_TOKENS` (500). GraphQL debug mode is off.
+- Per-client and global rate limits (`RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_PER_DAY`, `GLOBAL_LIMIT_PER_DAY`). They are in memory and per process, so treat them as a best-effort brake; the hard cap is a spend limit on the Anthropic workspace.
+- Errors are logged server-side; clients only see a generic message.
 
-- Python 3.11+
-- `pip` (or `uv`, `pipx`, etc.)
-- OpenAI API access with billing enabled
+## Configuration
 
-## Environment Variables
+| Variable | Purpose |
+| --- | --- |
+| `ANTHROPIC_API_KEY` | Claude API key (a secret, never committed) |
+| `CONTEXT_S3_URI` | `s3://bucket/key` of the private context file |
+| `CONTEXT_FILE_PATH` | Local context file for development (used if no S3 URI) |
+| `ANTHROPIC_MODEL`, `MAX_TOKENS`, `TOP_K` | Model, answer length and number of retrieved chunks (default 6) |
+| `ALLOWED_ORIGINS`, `MAX_QUESTION_CHARS`, `RATE_LIMIT_*`, `GLOBAL_LIMIT_PER_DAY` | Safeguards above |
 
-| Variable            | Required | Description                                                            |
-| ------------------- | -------- | ---------------------------------------------------------------------- |
-| `OPENAI_API_KEY`    | Yes      | API key used for both embedding and chat completion requests.          |
-| `CONTEXT_FILE_PATH` | Loader   | Absolute path to a local plain-text file for seeding the vector store. |
-| `PORT`              | Optional | Port exposed by the ASGI app (defaults to `8000`).                     |
-
-If you are supplying custom AWS credentials for the loader, rely on the standard AWS environment variables or configuration files (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, etc.).
-
-## Local Setup
+## Run locally
 
 ```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
+export ANTHROPIC_API_KEY=...            # or put it in .env
+export CONTEXT_FILE_PATH=./context.md   # keep this file out of git
+ALLOWED_ORIGINS=http://localhost:5173 uvicorn src.main:app --port 8000
+
+curl -s localhost:8000/graphql -H 'content-type: application/json' \
+  -d '{"query":"{ ask(question: \"What do you do at Pienso?\") }"}'
 ```
 
-Populate a `.env` file (or export variables) with the values in the table above.
-
-## Building the Knowledge Base
-
-Before you run the API, create or refresh the Chroma collection. Choose the option that matches your data source.
-
-**Local file source (`src/scripts/context.py`):**
+## Tests
 
 ```bash
-source .venv/bin/activate
-python -m src.scripts.context
+python -m pytest
 ```
 
-Set `CONTEXT_FILE_PATH` to the location of the file that should be embedded.
+Tests use a fake embedder and a fake Claude stream, so they need no network, keys or model download. They cover chunking, retrieval, the GraphQL query and websocket subscription, and the safeguards.
 
-**Remote S3 source (`src/scripts/loader.py`):**
+## Deploy
 
-```bash
-source .venv/bin/activate
-python -m src.scripts.loader
+The container (`Dockerfile`) runs on ECS Fargate. `.github/workflows/deploy.yaml` runs the tests, pushes the image to ECR and rolls the ECS service on every push to `main`. It needs the repository secret `AWS_ROLE_TO_ASSUME` (an OIDC role), an ECS cluster and service, the Anthropic key in Secrets Manager (referenced from `ecs-task-def.json`), and a task role that can `s3:GetObject` the context file. Browsers need `wss://`, so the service must sit behind TLS.
+
+## Layout
+
 ```
-
-Set `CONTEXT_FILE_PATH` to the local object path. This loader downloads file, chunks it, generates embeddings via OpenAI, and persists the collection to the `chroma/` directory.
-
-Re-run either loader whenever the source content changes.
-
-## Running the API (Local)
-
-```bash
-source .venv/bin/activate
-uvicorn src.main:app --host 0.0.0.0 --port ${PORT:-8000}
+src/main.py                 ASGI app: /graphql (HTTP + websocket), /health, CORS
+src/api/api.py              GraphQL schema and resolvers
+src/safeguards.py           input validation, origin check, rate limiting
+src/inference/inference.py  retrieve + stream answer from Claude
+src/scripts/context.py      read source (S3/file), chunk Markdown, build Chroma collection
+tests/                      chunking, retrieval, API behaviour, safeguards
 ```
-
-By default the service enables debug logging and loads environment variables via `python-dotenv` (`.env` in the project root).
-
-## GraphQL Usage
-
-The service exposes a single subscription `ask(question: String!): String!`. You can connect with a GraphQL IDE that supports subscriptions (e.g., Altair, GraphiQL with websockets, or Apollo Sandbox).
-
-Example operation:
-
-```graphql
-subscription AskMe {
-  ask(question: "What projects have you been working on lately?")
-}
-```
-
-Each chunk streamed by the OpenAI API is forwarded to the client; the final empty string completes the subscription.
-
-## Docker
-
-Build and run the container:
-
-```bash
-docker build -t ama-service .
-docker run --rm -p 8000:8000 \
-  -e OPENAI_API_KEY=$OPENAI_API_KEY \
-  -e CONTEXT_FILE_PATH=$CONTEXT_FILE_PATH \
-  -e CONTEXT_FILE_URL=$CONTEXT_FILE_URL \
-  -v "$(pwd)/chroma:/app/chroma" \
-  ama-service
-```
-
-Mount the `chroma/` directory so embeddings persist across container runs. Populate the collection on the host (recommended) or within the container by invoking the appropriate loader.
-
-## Troubleshooting
-
-- **Missing context**: Ensure the relevant loader (`src/scripts/context.py` or `src/scripts/loader.py`) has been run and the `chroma/` folder contains a `context` collection.
-- **OpenAI errors**: Verify billing status and model availability; throttling or permission issues surface in the logs.
-
-## Contributing
-
-Issues and pull requests are welcome. When proposing changes, include steps to reproduce, updated documentation if needed, and note any additional environment requirements.
