@@ -59,9 +59,9 @@ Tests use a fake embedder and a fake Claude stream, so they need no network, key
 
 ## Deploy
 
-What this service is (image, port, hostname, env vars, secret names) is in [`deploy/service.yaml`](deploy/service.yaml). Where it runs, and how it gets there, is owned by [rubenaluna/deploy](https://github.com/rubenaluna/deploy): on every push to `main`, `.github/workflows/deploy.yaml` runs the tests, then calls that repo's shared workflow, which builds the image, pushes it to ECR and rolls it out on the shared EC2 box behind Caddy (TLS, `wss://`) at `https://ama.rubenluna.com`.
+On every push to `main`, `.github/workflows/deploy.yaml` runs the tests, builds the image, pushes it to ECR and rolls it out on the shared app box (see [rubenaluna/deploy](https://github.com/rubenaluna/deploy)) at `https://ama.rubenluna.com`. It authenticates with GitHub OIDC as the role `gha-ama-service`, so there are no stored AWS keys.
 
-The Anthropic key is the SSM SecureString `/deploy/ama-service/ANTHROPIC_API_KEY`. The deploy role is `gha-ama-service` (GitHub OIDC, no stored keys). Changing a variable in the table above for production means editing `deploy/service.yaml`.
+How this service runs on the box is the settings block at the top of [`deploy/deploy.sh`](deploy/deploy.sh): its domain, port, health path, environment variables and the Secrets Manager id of the Anthropic key (`app/anthropic-api-key`). Change a setting by editing that block and pushing. `deploy/deploy.sh rollback`, run on the box, returns to the previous version. Caddy on the box terminates TLS, which browsers need for `wss://`.
 
 ## Layout
 
