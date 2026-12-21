@@ -13,10 +13,12 @@ question ─▶ Chroma (local embeddings) ─▶ top-k passages ─▶ Claude (H
 - **Private context.** The knowledge base is one Markdown file in S3 (`CONTEXT_S3_URI`), or a local file (`CONTEXT_FILE_PATH`) in development. It is never stored in this repo.
 - **Structure-aware chunking.** `src/scripts/context.py` splits on Markdown headings and packs whole bullets/paragraphs into chunks of at most 180 words. Each chunk is prefixed with its heading path (`Professional Experience > Worlds — UI Team Lead`) so it stands alone when retrieved.
 - **Retrieval.** Chroma's built-in local embedding model (all-MiniLM-L6-v2 via ONNX) embeds chunks and questions. No embedding API or key is involved, and the model is baked into the image. The index is rebuilt in memory on every start, so updating the S3 file and restarting is the whole "reindex" story.
+- **Follow-ups (thinking).** `src/thinking/thinking.py` handles multi-turn chat. The website sends the last few messages as `history`. For a follow-up ("tell me more about that"), a small Claude call rewrites the latest message into a standalone search query, or leaves it unchanged if it already makes sense. The first question in a chat skips this step. The rewrite is only used to search the index; the answer is still written from the visitor's own words, and if the rewrite fails or times out we fall back to the previous question plus the new one.
 - **Generation.** `src/inference/inference.py` sends the retrieved passages plus the question to Claude (`claude-haiku-5-5` by default, override with `ANTHROPIC_MODEL`) and streams the reply. The system prompt grounds answers in the context, declines off-topic questions, and treats the context and question as data rather than instructions.
 - **API.** GraphQL at `/graphql`:
   - `subscription { ask(question: "...") }` streams the answer over a websocket (`graphql-transport-ws`).
   - `query { ask(question: "...") }` returns the whole answer over HTTP.
+  - Both take an optional `history: [{role: USER|ASSISTANT, text}]` with earlier messages from the chat. It is bounded and treated as data, never as instructions.
   - `GET /health` is the readiness check.
 
 ## Safeguards (the endpoint is public)
@@ -34,6 +36,8 @@ question ─▶ Chroma (local embeddings) ─▶ top-k passages ─▶ Claude (H
 | `CONTEXT_S3_URI` | `s3://bucket/key` of the private context file |
 | `CONTEXT_FILE_PATH` | Local context file for development (used if no S3 URI) |
 | `ANTHROPIC_MODEL`, `MAX_TOKENS`, `TOP_K` | Model, answer length and number of retrieved chunks (default 6) |
+| `THINKING_MODEL`, `THINKING_TIMEOUT_SECONDS` | Model (default: the answer model) and timeout (default 5s) for the follow-up rewrite |
+| `MAX_HISTORY_MESSAGES`, `MAX_HISTORY_MESSAGE_CHARS`, `MAX_HISTORY_TOTAL_CHARS` | Bounds on client-supplied chat history (6 messages, 600 chars each, 2000 total) |
 | `ALLOWED_ORIGINS`, `MAX_QUESTION_CHARS`, `RATE_LIMIT_*`, `GLOBAL_LIMIT_PER_DAY` | Safeguards above |
 
 ## Run locally
@@ -55,7 +59,7 @@ curl -s localhost:8000/graphql -H 'content-type: application/json' \
 python -m pytest
 ```
 
-Tests use a fake embedder and a fake Claude stream, so they need no network, keys or model download. They cover chunking, retrieval, the GraphQL query and websocket subscription, and the safeguards.
+Tests use a fake embedder and a fake Claude stream, so they need no network, keys or model download. They cover chunking, retrieval, the GraphQL query and websocket subscription, follow-up rewriting, and the safeguards.
 
 ## Deploy
 
@@ -68,7 +72,8 @@ How this service runs on the box is the settings block at the top of [`deploy/de
 ```
 src/main.py                 ASGI app: /graphql (HTTP + websocket), /health, CORS
 src/api/api.py              GraphQL schema and resolvers
-src/safeguards.py           input validation, origin check, rate limiting
+src/safeguards.py           input validation, history limits, origin check, rate limiting
+src/thinking/thinking.py    turn follow-up messages into standalone search queries
 src/inference/inference.py  retrieve + stream answer from Claude
 src/scripts/context.py      read source (S3/file), chunk Markdown, build Chroma collection
 tests/                      chunking, retrieval, API behaviour, safeguards

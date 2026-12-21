@@ -7,6 +7,9 @@ from collections import defaultdict, deque
 from graphql import GraphQLError
 
 MAX_QUESTION_CHARS = int(os.getenv("MAX_QUESTION_CHARS", "500"))
+MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "6"))
+MAX_HISTORY_MESSAGE_CHARS = int(os.getenv("MAX_HISTORY_MESSAGE_CHARS", "600"))
+MAX_HISTORY_TOTAL_CHARS = int(os.getenv("MAX_HISTORY_TOTAL_CHARS", "2000"))
 RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "6"))
 RATE_LIMIT_PER_DAY = int(os.getenv("RATE_LIMIT_PER_DAY", "60"))
 GLOBAL_LIMIT_PER_DAY = int(os.getenv("GLOBAL_LIMIT_PER_DAY", "500"))
@@ -77,3 +80,29 @@ def check_request(request, question: str) -> str:
     if not limiter.allow(client_id(request)):
         raise GraphQLError("Too many questions right now. Please try again later.")
     return question
+
+
+def clean_history(history) -> list[dict]:
+    """Trim client-supplied chat history to what we are willing to send to the model.
+
+    The caller controls this, so it is bounded (message count, size per message,
+    total size) and treated as data. Oversized history is trimmed, oldest first,
+    rather than rejected. Returns ``[{"role": "user"|"assistant", "text": str}]``
+    starting with a visitor turn.
+    """
+    turns = []
+    for turn in (history or [])[-MAX_HISTORY_MESSAGES:]:
+        role = str(turn.get("role", "")).lower()
+        text = str(turn.get("text", "")).strip()[:MAX_HISTORY_MESSAGE_CHARS]
+        if role in ("user", "assistant") and text:
+            turns.append({"role": role, "text": text})
+    kept, total = [], 0
+    for turn in reversed(turns):  # newest turns win when over budget
+        total += len(turn["text"])
+        if total > MAX_HISTORY_TOTAL_CHARS:
+            break
+        kept.append(turn)
+    kept.reverse()
+    while kept and kept[0]["role"] != "user":
+        kept.pop(0)
+    return kept
