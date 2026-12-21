@@ -3,7 +3,7 @@ import json
 import pytest
 from starlette.testclient import TestClient
 
-from src import main
+from src import main, safeguards
 from src.inference import inference
 
 BIO = """# Bio
@@ -56,17 +56,50 @@ def app_client(monkeypatch, chroma, embedder):
     inference.init_index(chroma, BIO, embedder)
     fake = FakeClient()
     monkeypatch.setattr(inference, "_client", fake)
-    monkeypatch.setattr(main, "limiter", main.RateLimiter(100, 100, 100))
-    # no lifespan: the index is already built above
+    monkeypatch.setattr(safeguards, "limiter", safeguards.RateLimiter(100, 100, 100))
+    # no lifespan (no `with`): the index is already built above
     return TestClient(main.app), fake
 
 
-def parse_sse(text):
-    events = []
-    for block in text.strip().split("\n\n"):
-        lines = dict(ln.split(": ", 1) for ln in block.split("\n"))
-        events.append((lines["event"], json.loads(lines["data"])))
-    return events
+def gql(client, question, headers=None):
+    return client.post(
+        "/graphql",
+        json={"query": "query($q: String!){ ask(question: $q) }", "variables": {"q": question}},
+        headers=headers or {},
+    ).json()
+
+
+def subscribe(client, question, headers=None):
+    """Run the subscription over graphql-transport-ws; return (tokens, errors)."""
+    tokens, errors = [], []
+    with client.websocket_connect(
+        "/graphql", subprotocols=["graphql-transport-ws"], headers=headers or {}
+    ) as ws:
+        ws.send_json({"type": "connection_init"})
+        assert ws.receive_json()["type"] == "connection_ack"
+        ws.send_json(
+            {
+                "id": "1",
+                "type": "subscribe",
+                "payload": {
+                    "query": "subscription($q: String!){ ask(question: $q) }",
+                    "variables": {"q": question},
+                },
+            }
+        )
+        while True:
+            msg = ws.receive_json()
+            if msg["type"] == "next":
+                if msg["payload"].get("errors"):
+                    errors += [e["message"] for e in msg["payload"]["errors"]]
+                else:
+                    tokens.append(msg["payload"]["data"]["ask"])
+            elif msg["type"] == "error":
+                errors += [e["message"] for e in msg["payload"]]
+                break
+            elif msg["type"] == "complete":
+                break
+    return tokens, errors
 
 
 def test_retrieval_returns_the_relevant_section(app_client):
@@ -74,70 +107,77 @@ def test_retrieval_returns_the_relevant_section(app_client):
     assert "music" in docs[0].lower() and docs[0].startswith("Hobbies")
 
 
-def test_ask_streams_tokens_then_done(app_client):
+def test_query_returns_the_whole_answer(app_client):
     client, fake = app_client
-    r = client.post("/ask", json={"question": "Tell me about Pienso LangChain work"})
-    assert r.status_code == 200
-    assert r.headers["content-type"].startswith("text/event-stream")
-    events = parse_sse(r.text)
-    assert events == [("token", {"text": "Hello"}), ("token", {"text": " there"}), ("done", {})]
-    call = fake.calls[0]
-    assert call["model"] == inference.MODEL
-    assert "Pienso" in call["messages"][0]["content"]  # retrieved context reached the model
-    assert "<context>" in call["messages"][0]["content"]
+    assert gql(client, "Tell me about Pienso LangChain work") == {"data": {"ask": "Hello there"}}
+    content = fake.calls[0]["messages"][0]["content"]
+    assert fake.calls[0]["model"] == inference.MODEL
+    assert "Pienso" in content and "<context>" in content  # retrieved context reached the model
 
 
-def test_ask_validates_input(app_client):
+def test_subscription_streams_tokens(app_client):
     client, _ = app_client
-    assert client.post("/ask", content="not json").status_code == 400
-    assert client.post("/ask", json={}).status_code == 400
-    assert client.post("/ask", json={"question": "   "}).status_code == 400
-    too_long = "x" * (main.MAX_QUESTION_CHARS + 1)
-    assert client.post("/ask", json={"question": too_long}).status_code == 413
+    tokens, errors = subscribe(client, "Tell me about Pienso")
+    assert tokens == ["Hello", " there"] and errors == []
 
 
-def test_ask_rate_limits(app_client, monkeypatch):
+def test_input_is_validated(app_client):
     client, _ = app_client
-    monkeypatch.setattr(main, "limiter", main.RateLimiter(2, 100, 100))
-    codes = [client.post("/ask", json={"question": "hi"}).status_code for _ in range(3)]
-    assert codes == [200, 200, 429]
+    assert "Please ask a question" in gql(client, "   ")["errors"][0]["message"]
+    too_long = "x" * (safeguards.MAX_QUESTION_CHARS + 1)
+    assert "limited to" in gql(client, too_long)["errors"][0]["message"]
+    _, errors = subscribe(client, too_long)
+    assert "limited to" in errors[0]
 
 
-def test_model_errors_become_an_error_event_without_leaking_details(app_client, monkeypatch):
+def test_rate_limits_apply_to_queries_and_subscriptions(app_client, monkeypatch):
+    client, _ = app_client
+    monkeypatch.setattr(safeguards, "limiter", safeguards.RateLimiter(2, 100, 100))
+    assert "data" in gql(client, "hi")
+    assert subscribe(client, "hi")[1] == []
+    assert "Too many" in gql(client, "hi")["errors"][0]["message"]
+
+
+def test_disallowed_origin_is_refused_over_http_and_websocket(app_client):
+    client, _ = app_client
+    bad = {"Origin": "https://evil.example"}
+    assert "Origin not allowed" in gql(client, "hi", bad)["errors"][0]["message"]
+    assert "Origin not allowed" in subscribe(client, "hi", bad)[1][0]
+    ok = {"Origin": "https://rubenluna.com"}
+    assert gql(client, "hi", ok) == {"data": {"ask": "Hello there"}}
+
+
+def test_model_errors_are_generic_and_do_not_leak(app_client, monkeypatch):
     client, _ = app_client
     monkeypatch.setattr(inference, "_client", FakeClient(boom=True))
-    events = parse_sse(client.post("/ask", json={"question": "hi"}).text)
-    assert events[-1][0] == "error"
-    assert "api down" not in json.dumps(events)
+    assert gql(client, "hi")["errors"][0]["message"] == "Something went wrong. Please try again."
+    _, errors = subscribe(client, "hi")
+    assert errors == ["Something went wrong. Please try again."]
 
 
 def test_refusal_stop_reason_yields_polite_text(app_client, monkeypatch):
     client, _ = app_client
     monkeypatch.setattr(inference, "_client", FakeClient(parts=(), stop_reason="refusal"))
-    events = parse_sse(client.post("/ask", json={"question": "hi"}).text)
-    assert events[0] == ("token", {"text": inference.REFUSAL_TEXT})
+    assert gql(client, "hi") == {"data": {"ask": inference.REFUSAL_TEXT}}
 
 
-def test_cors_only_allows_configured_origins(app_client):
+def test_cors_preflight_only_for_configured_origins(app_client):
     client, _ = app_client
     ok = client.options(
-        "/ask",
-        headers={
-            "Origin": "https://rubenluna.com",
-            "Access-Control-Request-Method": "POST",
-            "Access-Control-Request-Headers": "content-type",
-        },
+        "/graphql",
+        headers={"Origin": "https://rubenluna.com", "Access-Control-Request-Method": "POST",
+                 "Access-Control-Request-Headers": "content-type"},
     )
     assert ok.headers.get("access-control-allow-origin") == "https://rubenluna.com"
     bad = client.options(
-        "/ask",
+        "/graphql",
         headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "POST"},
     )
     assert "access-control-allow-origin" not in bad.headers
 
 
 def test_rate_limiter_windows_and_global_budget():
-    rl = main.RateLimiter(per_minute=2, per_day=3, global_per_day=4)
+    rl = safeguards.RateLimiter(per_minute=2, per_day=3, global_per_day=4)
     assert rl.allow("a", 0) and rl.allow("a", 1)
     assert not rl.allow("a", 2)  # per-minute
     assert rl.allow("a", 100)  # window moved on

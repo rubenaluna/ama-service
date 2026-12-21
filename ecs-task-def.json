@@ -1,0 +1,40 @@
+{
+  "family": "ama-service",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "executionRoleArn": "arn:aws:iam::047719626299:role/app-ama-service",
+  "taskRoleArn": "arn:aws:iam::047719626299:role/app-ama-service",
+  "containerDefinitions": [
+    {
+      "name": "ama-service",
+      "image": "047719626299.dkr.ecr.us-east-2.amazonaws.com/rubenluna/ama-service-repository:latest",
+      "essential": true,
+      "portMappings": [{ "containerPort": 8000, "protocol": "tcp" }],
+      "environment": [
+        { "name": "PORT", "value": "8000" },
+        { "name": "CONTEXT_S3_URI", "value": "s3://rubenluna/ruben.txt" },
+        { "name": "ALLOWED_ORIGINS", "value": "https://rubenluna.com,https://www.rubenluna.com" }
+      ],
+      "secrets": [
+        {
+          "name": "ANTHROPIC_API_KEY",
+          "valueFrom": "REPLACE_WITH_ARN_OF_app/anthropic-api-key"
+        }
+      ],
+      "healthCheck": {
+        "command": ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""],
+        "interval": 30, "timeout": 5, "retries": 3, "startPeriod": 60
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/ama-service",
+          "awslogs-region": "us-east-2",
+          "awslogs-stream-prefix": "ecs"
+        }
+      }
+    }
+  ]
+}

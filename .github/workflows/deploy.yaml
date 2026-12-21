@@ -1,4 +1,4 @@
-name: Deploy to AWS Lambda
+name: Deploy to AWS ECS
 
 on:
   push:
@@ -7,7 +7,8 @@ on:
 env:
   AWS_REGION: us-east-2
   ECR_REPO: rubenluna/ama-service-repository
-  LAMBDA_FUNCTION: ama-service
+  ECS_CLUSTER: rubenluna-cluster
+  ECS_SERVICE: ama-service
 
 jobs:
   test:
@@ -44,12 +45,15 @@ jobs:
       - name: Build and push image
         run: |
           IMAGE_URI=${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPO }}:${{ github.sha }}
-          # Lambda rejects the multi-platform manifests that BuildKit attestations create.
-          docker build --provenance=false --platform linux/amd64 -t "$IMAGE_URI" .
+          docker build --platform linux/amd64 -t "$IMAGE_URI" .
           docker push "$IMAGE_URI"
           echo "IMAGE_URI=$IMAGE_URI" >> "$GITHUB_ENV"
 
-      - name: Update Lambda function
-        run: |
-          aws lambda update-function-code --function-name "$LAMBDA_FUNCTION" --image-uri "$IMAGE_URI"
-          aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION"
+      - name: Deploy to ECS
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v1
+        with:
+          task-definition: ecs-task-def.json
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          image: ${{ env.IMAGE_URI }}
+          wait-for-service-stability: true
