@@ -59,7 +59,9 @@ Tests use a fake embedder and a fake Claude stream, so they need no network, key
 
 ## Deploy
 
-The container (`Dockerfile`) runs on ECS Fargate. `.github/workflows/deploy.yaml` runs the tests, pushes the image to ECR and rolls the ECS service on every push to `main`. It needs the repository secret `AWS_ROLE_TO_ASSUME` (an OIDC role), an ECS cluster and service, the Anthropic key in Secrets Manager (referenced from `ecs-task-def.json`), and a task role that can `s3:GetObject` the context file. Browsers need `wss://`, so the service must sit behind TLS.
+What this service is (image, port, hostname, env vars, secret names) is in [`deploy/service.yaml`](deploy/service.yaml). Where it runs, and how it gets there, is owned by [rubenaluna/deploy](https://github.com/rubenaluna/deploy): on every push to `main`, `.github/workflows/deploy.yaml` runs the tests, then calls that repo's shared workflow, which builds the image, pushes it to ECR and rolls it out on the shared EC2 box behind Caddy (TLS, `wss://`) at `https://ama.rubenluna.com`.
+
+The Anthropic key is the SSM SecureString `/deploy/ama-service/ANTHROPIC_API_KEY`. The deploy role is `gha-ama-service` (GitHub OIDC, no stored keys). Changing a variable in the table above for production means editing `deploy/service.yaml`.
 
 ## Layout
 
