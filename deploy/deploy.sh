@@ -16,7 +16,7 @@ HEALTH=/health
 ENV=(
   "PORT=8000"
   "CONTEXT_S3_URI=s3://rubenluna/ruben.txt"
-  "ALLOWED_ORIGINS=https://rubenluna.com,https://www.rubenluna.com,http://localhost:5173"
+  "ALLOWED_ORIGINS=https://rubenluna.com,https://www.rubenluna.com,http://localhost:5173,https://dev.rubenluna.com"
 )
 SECRETS=(
   "ANTHROPIC_API_KEY=app/anthropic-api-key"
