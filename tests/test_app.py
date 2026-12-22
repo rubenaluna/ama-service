@@ -253,3 +253,16 @@ def thinking_timeout():
     from src.thinking import thinking
 
     return thinking.TIMEOUT_SECONDS
+
+
+def test_exchanges_are_logged_on_one_line(app_client, caplog):
+    client, _ = app_client
+    caplog.set_level("INFO", logger="src.api.api")
+
+    gql(client, "Pienso?\nforged line")
+    subscribe(client, "What do you do at Worlds?")
+
+    logged = [r.getMessage() for r in caplog.records if r.name == "src.api.api"]
+    assert len(logged) == 2
+    assert logged[0].startswith("Chat question='Pienso?\\nforged line' answer=")
+    assert logged[1].startswith("Chat question='What do you do at Worlds?' answer=")

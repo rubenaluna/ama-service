@@ -28,6 +28,7 @@ question ─▶ thinking (follow-ups only) ─▶ Chroma (local embeddings) ─�
 - Questions capped at `MAX_QUESTION_CHARS` (500); answers capped at `MAX_TOKENS` (500). GraphQL debug mode is off.
 - Per-client and global rate limits (`RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_PER_DAY`, `GLOBAL_LIMIT_PER_DAY`). They are in memory and per process, so treat them as a best-effort brake; the hard cap is a spend limit on the Anthropic workspace.
 - Errors are logged server-side; clients only see a generic message.
+- Each question and its answer is logged (`Chat question=... answer=...`), without the client address. Read them on the box with `docker logs <container> | grep "Chat question"`. Deploys keep only the live and previous containers, so older logs are removed.
 
 ## Configuration
 
